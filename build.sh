@@ -6,11 +6,13 @@
 set -euo pipefail
 
 readonly CUSTOM_REPO="https://github.com/usermahiro/android_kernel_common"
+readonly CUSTOM_BRANCH="6.12"
 readonly ANDROID_VERSION="android16"
 readonly KERNEL_VERSION="6.12"
-readonly MANIFEST_SUBLEVEL="38"
-readonly OS_PATCH_LEVEL="2025-09"
+readonly MANIFEST_SUBLEVEL="58"
+readonly OS_PATCH_LEVEL="2025-12"
 readonly VERSION="${ANDROID_VERSION}-${KERNEL_VERSION}"
+readonly KERNEL_NAME_TAG="Nyanmaru"
 
 readonly WORKSPACE="$(pwd)"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,18 +25,13 @@ readonly AK3_DIR="${WORKSPACE}/AnyKernel3"
 readonly BOT_NAME="kinosaki-bot"
 readonly BOT_EMAIL="kinosaki-bot@users.noreply.github.com"
 
-TARGET=""
-KSU_BRANCH=""
-KERNEL_NAME_OVERRIDE=""
-
 usage() {
   cat <<EOF
-Usage: $0 --target <6.12|cass> [options]
+Usage: $0 [options]
+
+Builds ${KERNEL_NAME_TAG} from branch ${CUSTOM_BRANCH} (${VERSION}-${OS_PATCH_LEVEL}).
 
 Options:
-  --target <6.12|cass>     Which kernel source branch to build (required)
-  --ksu-branch <ref>       KernelSU-Next branch/commit (default: dev tip)
-  --kernel-name <tag>      Override branding tag (default: Kinosaki-BORE or Kinosaki-CASS)
   -h, --help                Show this help
 EOF
 }
@@ -42,10 +39,7 @@ EOF
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --target)       TARGET="$2"; shift 2 ;;
-      --ksu-branch)   KSU_BRANCH="$2"; shift 2 ;;
-      --kernel-name)  KERNEL_NAME_OVERRIDE="$2"; shift 2 ;;
-      -h|--help)      usage; exit 0 ;;
+      -h|--help) usage; exit 0 ;;
       *)
         echo "Unknown argument: $1" >&2
         usage
@@ -53,12 +47,6 @@ parse_args() {
         ;;
     esac
   done
-
-  if [[ "$TARGET" != "6.12" && "$TARGET" != "cass" ]]; then
-    echo "ERROR: --target must be '6.12' or 'cass' (got: '${TARGET:-<empty>}')" >&2
-    usage
-    exit 1
-  fi
 }
 
 log()  { echo -e "\n\033[1;36m==> $*\033[0m"; }
@@ -72,21 +60,11 @@ on_error() {
 }
 trap 'on_error $LINENO' ERR
 
-CUSTOM_BRANCH=""
 BUILD_EPOCH=""
-KERNEL_NAME_TAG=""
 SUBLEVEL=""
 FILE_NAME=""
 KSU_VERSION=""
 KSU_GIT_TAG=""
-
-resolve_custom_branch() {
-  if [[ "$TARGET" == "6.12" ]]; then
-    CUSTOM_BRANCH="6.12"
-  else
-    CUSTOM_BRANCH="cass"
-  fi
-}
 
 apply_kconfig() {
   local defconfig="${KERNEL_DIR}/common/arch/arm64/configs/gki_defconfig"
@@ -211,14 +189,6 @@ set_build_timestamp() {
   GIT_COMMITTER_DATE=$(date -u -d "@${BUILD_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ')
   GIT_AUTHOR_DATE="$GIT_COMMITTER_DATE"
 
-  if [[ -n "$KERNEL_NAME_OVERRIDE" ]]; then
-    KERNEL_NAME_TAG=$(echo "$KERNEL_NAME_OVERRIDE" | sed 's/[^A-Za-z0-9._-]/-/g')
-  elif [[ "$TARGET" == "6.12" ]]; then
-    KERNEL_NAME_TAG="Kinosaki-BORE"
-  else
-    KERNEL_NAME_TAG="Kinosaki-CASS"
-  fi
-
   echo "Kernel branding tag: $KERNEL_NAME_TAG"
 }
 
@@ -238,20 +208,6 @@ extract_sublevel_and_name() {
 
   FILE_NAME="AK3-${label}-${KERNEL_NAME_TAG}-${stamp}"
   echo "File name: $FILE_NAME"
-}
-
-_ksu_checkout_branch() {
-  local ksu_repo="https://github.com/KernelSU-Next/KernelSU-Next.git"
-  local ksu_input="${KSU_BRANCH:-dev}"
-
-  [[ "$ksu_input" == "dev" ]] && return
-
-  git -C KernelSU-Next fetch --depth=50 origin "$ksu_input"
-  if git ls-remote --heads "$ksu_repo" "$ksu_input" | grep -q .; then
-    git -C KernelSU-Next checkout "origin/${ksu_input}"
-  else
-    git -C KernelSU-Next checkout "$ksu_input"
-  fi
 }
 
 _ksu_stamp_version() {
@@ -322,8 +278,6 @@ setup_kernelsu() {
   cd "$KERNEL_DIR"
 
   curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
-
-  _ksu_checkout_branch
 
   _ksu_stamp_version
   _ksu_soften_kbuild_guard
@@ -536,10 +490,9 @@ package_output() {
 
 main() {
   parse_args "$@"
-  resolve_custom_branch
 
   echo "============================================================"
-  echo " Kinosaki Kernel build - target: ${TARGET} (${VERSION}, branch ${CUSTOM_BRANCH})"
+  echo " ${KERNEL_NAME_TAG} Kernel build (${VERSION}-${OS_PATCH_LEVEL}, branch ${CUSTOM_BRANCH})"
   echo "============================================================"
 
   setup_build_environment
