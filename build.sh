@@ -19,7 +19,6 @@ readonly PATCH_DIR="${SCRIPT_DIR}/patches"
 readonly KERNEL_DIR="${WORKSPACE}/kernel"
 readonly OUT_DIR="/home/runner/out"
 readonly AK3_DIR="${WORKSPACE}/AnyKernel3"
-readonly KERNEL_PATCHES="${WORKSPACE}/kernel_patches"
 
 readonly BOT_NAME="kinosaki-bot"
 readonly BOT_EMAIL="kinosaki-bot@users.noreply.github.com"
@@ -131,9 +130,6 @@ setup_build_environment() {
     export PATH="${WORKSPACE}/git-repo:${PATH}"
   fi
 
-  rm -rf "$KERNEL_PATCHES"
-  git clone --depth=1 https://github.com/WildKernels/kernel_patches.git "$KERNEL_PATCHES"
-
   rm -rf "$AK3_DIR"
   git clone --depth=1 https://github.com/usermahiro/AnyKernel3.git -b gki-2.0 "$AK3_DIR"
 
@@ -244,29 +240,6 @@ extract_sublevel_and_name() {
   echo "File name: $FILE_NAME"
 }
 
-apply_kernel_fixes() {
-  log "Applying kernel fixes"
-  cd "${KERNEL_DIR}/common"
-
-  local glibc_version
-  glibc_version="$(ldd --version 2>/dev/null | head -n1 | awk '{print $NF}')"
-
-  if [[ "$(printf '%s\n' "2.38" "$glibc_version" | sort -V | head -n1)" != "2.38" ]]; then
-    echo "GLIBC ${glibc_version} < 2.38, skipping resolve_btfids Makefile fix"
-    return
-  fi
-
-  echo "GLIBC ${glibc_version} >= 2.38, checking resolve_btfids Makefile..."
-  local target="tools/bpf/resolve_btfids/Makefile"
-
-  if grep -q '$(Q)$(MAKE) -C $(SUBCMD_SRC) OUTPUT=$(abspath $(dir $@))/ $(abspath $@)' "$target"; then
-    sed -i '/\$(Q)\$(MAKE) -C \$(SUBCMD_SRC) OUTPUT=\$(abspath \$(dir \$@))\/ \$(abspath \$@)/s//$(Q)$(MAKE) -C $(SUBCMD_SRC) EXTRA_CFLAGS="$(CFLAGS)" OUTPUT=$(abspath $(dir $@))\/ $(abspath $@)/' "$target"
-    echo "  -> Makefile EXTRA_CFLAGS fix applied"
-  else
-    echo "  -> pattern not found / already fixed, skipping"
-  fi
-}
-
 _ksu_checkout_branch() {
   local ksu_repo="https://github.com/KernelSU-Next/KernelSU-Next.git"
   local ksu_input="${KSU_BRANCH:-dev}"
@@ -361,77 +334,6 @@ setup_kernelsu() {
   echo "SUSFS: provided by Next's susfs_guard LKM (no in-kernel SUSFS patch)"
 }
 
-# Patches the anchored helper.
-readonly PERF_ANCHORED=(
-  "clear_page_16bytes_align.patch"
-  "increase_sk_mem_packets.patch"
-)
-
-# Applied patches.
-readonly PERF_PATCHES=(
-  "file_struct_8bytes_align.patch"
-  "reduce_cache_pressure.patch"
-  "mem_opt_prefetch.patch"
-  "optimise_memcmp.patch"
-  "minimise_wakeup_time.patch"
-  "reduce_gc_thread_sleep_time.patch"
-  "add_timeout_wakelocks_globally.patch"
-  "f2fs_reduce_congestion.patch"
-  "reduce_freeze_timeout.patch"
-  "avoid_extra_s2idle_wake_attempts.patch"
-  "disable_cache_hot_buddy.patch"
-  "increase_ext4_default_commit_age.patch"
-  "reduce_pci_pme_wakeups.patch"
-  "silence_system_logspam.patch"
-)
-
-_apply_perf_patch() {
-  local name="$1" path="${KERNEL_PATCHES}/common/$1" out
-  if [[ ! -f "$path" ]]; then
-    warn "performance patch missing, skipped: $name"
-    return 0
-  fi
-  if out=$(patch -p1 -F3 --forward < "$path" 2>&1); then
-    echo "+ $name"
-  elif grep -q "Reversed (or previously applied)" <<<"$out"; then
-    echo "= $name already applied"
-  else
-    warn "performance patch did not apply, continuing: $name"
-    echo "$out" | tail -n 20
-    return 0
-  fi
-}
-
-setup_performance() {
-  log "Applying performance patches"
-  cd "${KERNEL_DIR}/common"
-
-  local wakeup="drivers/base/power/wakeup.c"
-  if grep -q "^void pm_system_wakeup(void)" "$wakeup"; then
-    sed -i '/^void pm_system_wakeup(void)/,/^}/{ /suspend_abort_fs_sync();/d }' "$wakeup"
-  fi
-
-  local name
-  for name in "${PERF_PATCHES[@]}"; do
-    _apply_perf_patch "$name"
-  done
-
-  python3 "${PATCH_DIR}/perf_compat.py" "${KERNEL_DIR}/common" || \
-    warn "perf_compat.py did not finish cleanly"
-}
-
-setup_bbrv3() {
-  log "Applying BBRv3"
-  cd "${KERNEL_DIR}/common"
-
-  local patch_path="${KERNEL_PATCHES}/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android16-6.12.patch"
-  [[ -f "$patch_path" ]] || die "BBRv3 patch missing at ${patch_path}"
-
-  python3 "${PATCH_DIR}/bbrv3_compat.py" "${KERNEL_DIR}/common" "$patch_path"
-
-  apply_kconfig "CONFIG_TCP_CONG_BBR3=y"
-}
-
 setup_nomount() {
   log "Setting up NoMount"
   cd "$KERNEL_DIR"
@@ -447,173 +349,6 @@ setup_nomount() {
   echo "NoMount commit: $(git -C "${KERNEL_DIR}/common/NoMount" rev-parse HEAD)"
 
   apply_kconfig "CONFIG_NOMOUNT=y"
-}
-
-setup_bbg() {
-  log "Setting up Baseband Guard"
-  cd "$KERNEL_DIR"
-
-  wget -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
-
-  sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' \
-    common/security/Kconfig
-
-  grep -q "baseband_guard" common/security/Kconfig \
-    || die "baseband_guard not found in common/security/Kconfig"
-
-  apply_kconfig "CONFIG_BBG=y"
-}
-
-setup_networking() {
-  log "Setting up networking configs"
-
-  apply_kconfig "$(cat <<'EOF'
-CONFIG_IP_SET=y
-CONFIG_IP_SET_MAX=65534
-CONFIG_IP_SET_BITMAP_IP=y
-CONFIG_IP_SET_BITMAP_IPMAC=y
-CONFIG_IP_SET_BITMAP_PORT=y
-CONFIG_IP_SET_HASH_IP=y
-CONFIG_IP_SET_HASH_IPMARK=y
-CONFIG_IP_SET_HASH_IPPORT=y
-CONFIG_IP_SET_HASH_IPPORTIP=y
-CONFIG_IP_SET_HASH_IPPORTNET=y
-CONFIG_IP_SET_HASH_IPMAC=y
-CONFIG_IP_SET_HASH_MAC=y
-CONFIG_IP_SET_HASH_NETPORTNET=y
-CONFIG_IP_SET_HASH_NET=y
-CONFIG_IP_SET_HASH_NETNET=y
-CONFIG_IP_SET_HASH_NETPORT=y
-CONFIG_IP_SET_HASH_NETIFACE=y
-CONFIG_IP_SET_LIST_SET=y
-CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
-CONFIG_NETFILTER_XT_SET=y
-CONFIG_NETFILTER_XT_TARGET_LOG=y
-CONFIG_NETFILTER_XT_MATCH_RECENT=y
-CONFIG_IP6_NF_NAT=y
-CONFIG_IP6_NF_TARGET_MASQUERADE=y
-CONFIG_TCP_CONG_ADVANCED=y
-CONFIG_TCP_CONG_BBR=y
-CONFIG_TCP_CONG_BBR3=y
-# CONFIG_TCP_CONG_CUBIC is not set
-# CONFIG_TCP_CONG_BIC is not set
-CONFIG_TCP_CONG_WESTWOOD=y
-# CONFIG_TCP_CONG_HTCP is not set
-CONFIG_DEFAULT_BBR=y
-CONFIG_DEFAULT_TCP_CONG="westwood"
-CONFIG_NET_SCH_FQ=y
-CONFIG_NET_SCH_FQ_CODEL=y
-CONFIG_NET_SCH_CAKE=y
-CONFIG_NET_ACT_CONNMARK=y
-CONFIG_IP_NF_TARGET_TTL=y
-CONFIG_IP6_NF_TARGET_HL=y
-CONFIG_IP6_NF_MATCH_HL=y
-CONFIG_WIREGUARD=y
-CONFIG_CIFS=y
-CONFIG_NETWORK_FILESYSTEMS=y
-CONFIG_NETFS_SUPPORT=y
-CONFIG_KEYS=y
-CONFIG_CIFS_XATTR=y
-CONFIG_CIFS_POSIX=y
-EOF
-)"
-
-  cd "${KERNEL_DIR}/common"
-  sed -i '/"fs\/netfs\/netfs\.ko",/d' modules.bzl
-}
-
-setup_droidspaces() {
-  log "Setting up DroidSpaces-OSS"
-  cd "$WORKSPACE"
-  rm -rf Droidspaces-OSS
-  git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git
-
-  cd "${KERNEL_DIR}/common"
-  cp "${WORKSPACE}/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI/kernel-6.12/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch" ./
-  patch -p1 < 001.GKI-6.12-or-above-fix_sysvipc_kabi.patch
-
-  {
-    echo
-    echo 'EXPORT_SYMBOL_GPL(put_ipc_ns);'
-  } >> "${KERNEL_DIR}/common/ipc/namespace.c"
-
-  {
-    echo
-    echo 'EXPORT_SYMBOL_GPL(init_ipc_ns);'
-  } >> "${KERNEL_DIR}/common/ipc/msgutil.c"
-
-  apply_kconfig "$(cat <<'EOF'
-CONFIG_PID_NS=y
-CONFIG_SYSVIPC=y
-CONFIG_POSIX_MQUEUE=y
-CONFIG_IPC_NS=y
-CONFIG_DEVTMPFS=y
-CONFIG_BINFMT_MISC=y
-CONFIG_BINFMT_SCRIPT=y
-CONFIG_BINFMT_ELF=y
-CONFIG_USER_NS=y
-EOF
-)"
-}
-
-setup_ntsync() {
-  log "Applying NTSync patches"
-  cd "${KERNEL_DIR}/common"
-
-  echo "Removing pre-existing ntsync files for android16-6.12"
-  rm -f include/uapi/linux/ntsync.h
-  rm -f drivers/misc/ntsync.c
-
-  patch -p1 < "${KERNEL_PATCHES}/common/ntsync/ntsync_compat_${VERSION}.patch"
-  patch -p1 < "${KERNEL_PATCHES}/common/ntsync/ntsync_base.patch"
-
-  apply_kconfig "CONFIG_NTSYNC=y"
-}
-
-_kernel_version_le() {
-  [[ "$(printf '%s\n' "$KERNEL_VERSION" "$1" | sort -V | head -n1)" == "$KERNEL_VERSION" ]]
-}
-
-apply_ptrace_patch() {
-  log "Checking ptrace patch (kernel ${KERNEL_VERSION})"
-  if _kernel_version_le "5.16"; then
-    cd "${KERNEL_DIR}/common"
-    patch -p1 -F3 < "${KERNEL_PATCHES}/gki_ptrace.patch"
-  else
-    echo "Kernel >= 5.16, skipping ptrace patch"
-  fi
-}
-
-apply_unicode_fix() {
-  log "Applying unicode fix patch"
-  cd "${KERNEL_DIR}/common"
-  if _kernel_version_le "5.16"; then
-    patch -p1 --forward < "${KERNEL_PATCHES}/common/unicode_bypass_fix_6.1-.patch"
-  else
-    patch -p1 --forward < "${KERNEL_PATCHES}/common/unicode_bypass_fix_6.1+.patch"
-  fi
-}
-
-setup_misc_and_btf() {
-  log "Setting up misc kernel configs"
-  apply_kconfig "$(cat <<'EOF'
-CONFIG_OVERLAY_FS=y
-CONFIG_TMPFS_XATTR=y
-CONFIG_TMPFS_POSIX_ACL=y
-CONFIG_KALLSYMS=y
-CONFIG_KALLSYMS_ALL=y
-CONFIG_BPF_EVENTS=y
-CONFIG_KPROBE_EVENTS=y
-CONFIG_UPROBES=y
-CONFIG_UPROBE_EVENTS=y
-CONFIG_FUSE_BPF=y
-CONFIG_DEBUG_INFO_BTF=y
-CONFIG_FANOTIFY=y
-CONFIG_FANOTIFY_ACCESS_PERMISSIONS=y
-CONFIG_ZRAM=y
-CONFIG_ZSMALLOC=y
-EOF
-)"
 }
 
 apply_kernel_branding() {
@@ -812,17 +547,7 @@ main() {
   set_build_timestamp
   extract_sublevel_and_name
   setup_kernelsu
-  apply_kernel_fixes
-  setup_performance
-  setup_bbrv3
   setup_nomount
-  setup_bbg
-  setup_networking
-  setup_droidspaces
-  setup_ntsync
-  apply_ptrace_patch
-  apply_unicode_fix
-  setup_misc_and_btf
   apply_kernel_branding
   remove_protected_exports
   clean_kernel_flags
